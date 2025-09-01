@@ -8,9 +8,8 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 
 # --- CONFIGURATION ---
 WEB_APP_URL = os.environ.get("WEB_APP_URL")
-# Let's change this to 3 as you requested for the example.
 TARGET_PRODUCTS_PER_RUN = 3
-MAX_PAGES_TO_CHECK = 5       # It will check up to 5 pages of a category before giving up
+MAX_PAGES_TO_CHECK = 5
 BASE_DOMAIN = "https://www.daraz.com.bd"
 SEARCH_URLS = [
     "https://www.daraz.com.bd/catalog/?q=shirt", "https://www.daraz.com.bd/catalog/?q=bra",
@@ -43,8 +42,28 @@ def get_existing_products(url):
         print(f"[ERROR] Could not fetch existing product data: {e}")
         return set(), set()
 
+# --- NEW, MORE RELIABLE IMAGE VALIDATOR ---
+def is_actually_image(url):
+    """
+    Checks the URL's Content-Type header to confirm it's an image and not an XML error page.
+    """
+    try:
+        response = requests.head(url, headers={'User-Agent': USER_AGENT}, timeout=7, allow_redirects=True)
+        # Check if the request was successful and the content type starts with 'image/'
+        if response.status_code == 200 and 'image/' in response.headers.get('Content-Type', ''):
+            return True
+        else:
+            # This is where we catch the XML error pages
+            print(f"    [Skipping URL] Not a valid image. Status: {response.status_code}, Type: {response.headers.get('Content-Type', 'N/A')}")
+            return False
+    except requests.exceptions.RequestException as e:
+        print(f"    [Skipping URL] Request failed: {e}")
+        return False
+
 def scrape_product_details(page, url):
-    """The robust, final version of our single-product scraper."""
+    """
+    Scrapes product details and now discards the entire product if no valid images are found.
+    """
     print(f"Scraping details for: {url}")
     try:
         page.goto(url, timeout=90000, wait_until="domcontentloaded")
@@ -64,28 +83,45 @@ def scrape_product_details(page, url):
     discount = "N/A"
     if soup.find('span', class_='pdp-product-price__discount'): discount = soup.find('span', 'pdp-product-price__discount').text.strip()
     
-    image_urls = []
+    # --- ENHANCED IMAGE VALIDATION LOGIC ---
+    validated_image_urls = []
     gallery = soup.find('div', class_='item-gallery')
     if gallery:
         thumbnails = gallery.find_all('img', class_='item-gallery__thumbnail-image')
-        for img in thumbnails:
-            if img.has_attr('src'):
-                high_res = re.sub(r'_\d+x\d+q\d+\.jpg|\.webp', '', img['src'])
-                image_urls.append(high_res)
-        print(f"Found {len(image_urls)} image(s).")
+        if not thumbnails:
+             # If there are no images on the page at all, we can proceed.
+             print("Product has no images to validate.")
+        else:
+            print(f"Found {len(thumbnails)} potential image thumbnails. Validating...")
+            for img in thumbnails:
+                if img.has_attr('src'):
+                    # Get the high-resolution URL from the thumbnail source
+                    potential_url = "https:" + re.sub(r'_\d+x\d+q\d+\.jpg|\.webp', '', img['src'])
+                    
+                    # Use our reliable function to check if it's a real image
+                    if is_actually_image(potential_url):
+                        validated_image_urls.append(potential_url)
 
-    return {"title": title, "price": price, "discount": discount, "product_url": url, "image_urls": image_urls}
+            # --- CRITICAL QUALITY CHECK ---
+            # If we found thumbnails but NONE of them led to a valid image, discard the product.
+            if not validated_image_urls:
+                print(f"**DISCARDING PRODUCT '{title[:30]}...'**: All its image URLs led to errors or were not valid images.")
+                return {} # Return an empty dictionary to signal failure
+
+    print(f"Found {len(validated_image_urls)} valid image(s).")
+    return {"title": title, "price": price, "discount": discount, "product_url": url, "image_urls": validated_image_urls}
+
 
 def send_single_product_to_sheet(details, url):
     """Sends a single product's data and returns True on success, False on failure."""
     if not url or not details:
         return False
     
-    title_preview = details.get('title', 'N/A')[:40]
+    title_preview = details.get('title', 'NA')[:40]
     print(f"--- Attempting to send '{title_preview}...' to Google Sheets ---")
     try:
         response = requests.post(url, json=details, timeout=20)
-        response.raise_for_status() # Will raise an error for 4xx/5xx responses
+        response.raise_for_status()
         print(f"    SUCCESS: Data sent successfully.")
         return True
     except requests.exceptions.RequestException as e:
@@ -106,11 +142,12 @@ def main_scraper():
         context = browser.new_context(user_agent=USER_AGENT, viewport={'width': 1920, 'height': 1080})
         page = context.new_page()
         
-        # This new counter tracks successful sends, not just scraped items.
         successfully_sent_count = 0
         
         try:
             for page_num in range(1, MAX_PAGES_TO_CHECK + 1):
+                if successfully_sent_count >= TARGET_PRODUCTS_PER_RUN: break
+                
                 current_url = f"{base_search_url}&page={page_num}"
                 print(f"\n--- Checking Search Page {page_num}: {current_url} ---")
                 try:
@@ -135,24 +172,20 @@ def main_scraper():
 
                 print(f"Found {len(candidate_urls)} new potential products. Trying to scrape and send until target is met.")
                 for url in candidate_urls:
-                    # Stop scraping new items on this page if our goal has been met.
-                    if successfully_sent_count >= TARGET_PRODUCTS_PER_RUN:
-                        break
+                    if successfully_sent_count >= TARGET_PRODUCTS_PER_RUN: break
                         
                     details = scrape_product_details(page, url)
+                    
+                    # The details dictionary will be empty if the images were invalid, so this 'if' handles it perfectly.
                     if details and details.get('title') != 'Title Not Found' and details['title'] not in existing_titles:
-                        # Attempt to send the single product's data right away.
                         if send_single_product_to_sheet(details, WEB_APP_URL):
                             successfully_sent_count += 1
                             existing_titles.add(details['title']) 
                             existing_urls.add(url)
                             print(f"Total successful sends so far: {successfully_sent_count}/{TARGET_PRODUCTS_PER_RUN}.")
-                        # If sending fails, the script simply moves on to the next candidate URL.
                 
-                # Stop checking new pages if the overall target is met.
-                if successfully_sent_count >= TARGET_PRODUCTS_PER_RUN:
-                    print(f"\nTarget of {TARGET_PRODUCTS_PER_RUN} successfully sent products reached. Stopping the search.")
-                    break
+            if successfully_sent_count >= TARGET_PRODUCTS_PER_RUN:
+                print(f"\nTarget of {TARGET_PRODUCTS_PER_RUN} successfully sent products reached.")
             
             if successfully_sent_count == 0:
                 print(f"\nNo new products were successfully sent after checking up to {MAX_PAGES_TO_CHECK} pages.")
