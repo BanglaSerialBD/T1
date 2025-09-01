@@ -42,28 +42,45 @@ def get_existing_products(url):
         print(f"[ERROR] Could not fetch existing product data: {e}")
         return set(), set()
 
-# --- NEW, MORE RELIABLE IMAGE VALIDATOR ---
 def is_actually_image(url):
-    """
-    Checks the URL's Content-Type header to confirm it's an image and not an XML error page.
-    """
+    """Checks the URL's Content-Type header to confirm it's an image and not an XML/HTML page."""
     try:
         response = requests.head(url, headers={'User-Agent': USER_AGENT}, timeout=7, allow_redirects=True)
-        # Check if the request was successful and the content type starts with 'image/'
         if response.status_code == 200 and 'image/' in response.headers.get('Content-Type', ''):
             return True
         else:
-            # This is where we catch the XML error pages
-            print(f"    [Skipping URL] Not a valid image. Status: {response.status_code}, Type: {response.headers.get('Content-Type', 'N/A')}")
+            print(f"    [Validation Failed] Status: {response.status_code}, Type: {response.headers.get('Content-Type', 'N/A')}")
             return False
     except requests.exceptions.RequestException as e:
-        print(f"    [Skipping URL] Request failed: {e}")
+        print(f"    [Validation Failed] Request error: {e}")
         return False
 
+# --- NEW 3-STEP IMAGE VALIDATION AND CLEANING FUNCTION ---
+def get_valid_image_url(url):
+    """
+    Validates a potential image URL using a three-step process:
+    1. Check the original URL.
+    2. If it fails and ends with '_', clean it and check again.
+    3. If all checks fail, return None.
+    """
+    # Step 1: Check the original URL
+    if is_actually_image(url):
+        return url
+    
+    # Step 2: If the first check fails, see if it's eligible for cleaning
+    if re.search(r'\.(jpg|jpeg|png)_$', url, re.IGNORECASE):
+        cleaned_url = url.rstrip('_')
+        print(f"    Original URL failed. Testing cleaned version: {cleaned_url}")
+        # Step 2a: Check the cleaned URL
+        if is_actually_image(cleaned_url):
+            return cleaned_url
+    
+    # Step 3: If all attempts fail, give up
+    print(f"    [Discarding URL] All validation attempts failed for: {url}")
+    return None
+
 def scrape_product_details(page, url):
-    """
-    Scrapes product details and now discards the entire product if no valid images are found.
-    """
+    """Scrapes product details and uses the new 3-step validation for images."""
     print(f"Scraping details for: {url}")
     try:
         page.goto(url, timeout=90000, wait_until="domcontentloaded")
@@ -83,39 +100,41 @@ def scrape_product_details(page, url):
     discount = "N/A"
     if soup.find('span', class_='pdp-product-price__discount'): discount = soup.find('span', 'pdp-product-price__discount').text.strip()
     
-    # --- ENHANCED IMAGE VALIDATION LOGIC ---
     validated_image_urls = []
     gallery = soup.find('div', class_='item-gallery')
     if gallery:
         thumbnails = gallery.find_all('img', class_='item-gallery__thumbnail-image')
-        if not thumbnails:
-             # If there are no images on the page at all, we can proceed.
-             print("Product has no images to validate.")
-        else:
+        if thumbnails:
             print(f"Found {len(thumbnails)} potential image thumbnails. Validating...")
             for img in thumbnails:
-                if img.has_attr('src'):
-                    # Get the high-resolution URL from the thumbnail source
-                    potential_url = "https:" + re.sub(r'_\d+x\d+q\d+\.jpg|\.webp', '', img['src'])
-                    
-                    # Use our reliable function to check if it's a real image
-                    if is_actually_image(potential_url):
-                        validated_image_urls.append(potential_url)
+                raw_src = img.get('src', '')
+                if not raw_src: continue
 
-            # --- CRITICAL QUALITY CHECK ---
-            # If we found thumbnails but NONE of them led to a valid image, discard the product.
+                # --- BUG FIX for URL CONSTRUCTION ---
+                if raw_src.startswith('//'):
+                    base_url = 'https:' + raw_src
+                else:
+                    base_url = raw_src # Assumes it's already a full URL
+
+                # Clean the URL to get the high-res version
+                potential_url = re.sub(r'_\d+x\d+q\d+\.jpg|\.webp|_\d+x\d+q\d+\.png', '', base_url)
+                
+                # Use our new robust validation function
+                valid_url = get_valid_image_url(potential_url)
+                if valid_url:
+                    validated_image_urls.append(valid_url)
+
+            # If, after all that, no images are valid, discard the product.
             if not validated_image_urls:
-                print(f"**DISCARDING PRODUCT '{title[:30]}...'**: All its image URLs led to errors or were not valid images.")
-                return {} # Return an empty dictionary to signal failure
+                print(f"**DISCARDING PRODUCT '{title[:30]}...'**: All its image thumbnails led to invalid or broken URLs.")
+                return {}
 
-    print(f"Found {len(validated_image_urls)} valid image(s).")
+    print(f"Found {len(validated_image_urls)} valid image(s) for this product.")
     return {"title": title, "price": price, "discount": discount, "product_url": url, "image_urls": validated_image_urls}
-
 
 def send_single_product_to_sheet(details, url):
     """Sends a single product's data and returns True on success, False on failure."""
-    if not url or not details:
-        return False
+    if not url or not details: return False
     
     title_preview = details.get('title', 'NA')[:40]
     print(f"--- Attempting to send '{title_preview}...' to Google Sheets ---")
@@ -129,11 +148,10 @@ def send_single_product_to_sheet(details, url):
         return False
 
 def main_scraper():
-    """Main scraper that sends products one by one and continues until the target is met."""
+    """Main scraper with robust, multi-step image validation."""
     print("--- Starting the full scraping process... ---")
     existing_titles, existing_urls = get_existing_products(WEB_APP_URL)
-    if existing_titles is None:
-        return
+    if existing_titles is None: return
 
     base_search_url = random.choice(SEARCH_URLS)
     
@@ -143,7 +161,6 @@ def main_scraper():
         page = context.new_page()
         
         successfully_sent_count = 0
-        
         try:
             for page_num in range(1, MAX_PAGES_TO_CHECK + 1):
                 if successfully_sent_count >= TARGET_PRODUCTS_PER_RUN: break
@@ -176,7 +193,6 @@ def main_scraper():
                         
                     details = scrape_product_details(page, url)
                     
-                    # The details dictionary will be empty if the images were invalid, so this 'if' handles it perfectly.
                     if details and details.get('title') != 'Title Not Found' and details['title'] not in existing_titles:
                         if send_single_product_to_sheet(details, WEB_APP_URL):
                             successfully_sent_count += 1
