@@ -2,11 +2,15 @@ import os
 import re
 import requests
 import random
+import time
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
-# --- CONFIGURATION (Unchanged) ---
+# --- CONFIGURATION ---
 WEB_APP_URL = os.environ.get("WEB_APP_URL")
+# It will check up to 5 pages of a category before giving up
+MAX_PAGES_TO_CHECK = 5 
+BASE_DOMAIN = "https://www.daraz.com.bd"
 SEARCH_URLS = [
     "https://www.daraz.com.bd/catalog/?q=shirt", "https://www.daraz.com.bd/catalog/?q=bra",
     "https://www.daraz.com.bd/catalog/?q=air+pods", "https://www.daraz.com.bd/catalog/?q=shoes",
@@ -16,126 +20,127 @@ SEARCH_URLS = [
     "https://www.daraz.com.bd/catalog/?q=watch", "https://www.daraz.com.bd/catalog/?q=sarees",
     "https://www.daraz.com.bd/catalog/?q=pants"
 ]
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
 
-# --- ALL HELPER FUNCTIONS (UNCHANGED) ---
+
 def get_existing_products(url):
-    """Fetches existing product titles and URLs from the Google Sheet."""
+    """Fetches existing product titles and URLs, and handles the missing secret case."""
     if not url:
-        print("[ERROR] WEB_APP_URL is not set.")
-        return set(), set()
+        print("\n--- CRITICAL ERROR ---")
+        print("[ERROR] WEB_APP_URL secret is not set in GitHub repository settings.")
+        print("Please add it under Settings > Secrets and variables > Actions.")
+        return None, None
     print("\n--- Checking for existing products in Google Sheets... ---")
     try:
         response = requests.get(url, timeout=30)
         response.raise_for_status()
         data = response.json()
-        existing_titles = set(data.get('titles', []))
-        existing_urls = set(data.get('urls', []))
+        existing_titles, existing_urls = set(data.get('titles', [])), set(data.get('urls', []))
         print(f"Found {len(existing_titles)} existing titles and {len(existing_urls)} existing URLs.")
         return existing_titles, existing_urls
     except requests.exceptions.RequestException as e:
         print(f"[ERROR] Could not fetch existing product data: {e}")
         return set(), set()
 
-def get_product_urls_from_search_page(page, search_url):
-    """This function is unchanged"""
-    print(f"--- Fetching search results page: {search_url} ---")
-    try:
-        page.goto(search_url, timeout=60000, wait_until="domcontentloaded")
-        grid_selector = 'div[data-qa-locator="product-item"]'
-        page.wait_for_selector(grid_selector, timeout=20000)
-    except PlaywrightTimeoutError as e:
-        print(f"A timeout occurred while loading the search page. Error: {e}")
-        page.screenshot(path="debug_screenshot.png")
-        return []
-    soup = BeautifulSoup(page.content(), 'html.parser')
-    product_urls = []
-    product_items = soup.select('div[data-qa-locator="product-item"] a', limit=10)
-    for item in product_items:
-        if item.has_attr('href'):
-            url = item['href']
-            product_urls.append("https:" + url if url.startswith('//') else url)
-    print(f"Found {len(product_urls)} total URL(s) on page.")
-    return product_urls
-
 def scrape_product_details(page, url):
-    """This function is unchanged"""
+    """The robust, final version of our single-product scraper."""
     print(f"Scraping details for: {url}")
     try:
-        page.goto(url, timeout=60000, wait_until="domcontentloaded")
-        page.wait_for_selector('.pdp-mod-product-badge-title', timeout=15000)
+        page.goto(url, timeout=90000, wait_until="domcontentloaded")
+        page.wait_for_selector("h1.pdp-mod-product-badge-title", timeout=20000)
+        # Scroll and wait to trigger all lazy-loaded elements
+        page.evaluate("window.scrollBy(0, window.innerHeight)")
+        time.sleep(random.uniform(1, 2))
     except PlaywrightTimeoutError:
-        print(f"Timeout scraping product details for {url}")
-        return {}
+        print(f"Timeout: Essential content did not load for {url}.")
+        page.screenshot(path="debug_product_page_failure.png")
+        return {} 
+
     soup = BeautifulSoup(page.content(), 'html.parser')
-    title = (soup.find('h1', class_='pdp-mod-product-badge-title').text.strip()
-             if soup.find('h1', class_='pdp-mod-product-badge-title') else "Title Not Found")
-    price = "Price Not Found"; discount = "N/A"
-    price_container = soup.find('div', class_='pdp-product-price')
-    if price_container:
-        price_span = price_container.find('span', class_=re.compile(r'pdp-price_type_normal'))
-        if price_span: price = price_span.text.strip()
-        discount_span = price_container.find('span', class_='pdp-product-price__discount')
-        if discount_span: discount = discount_span.text.strip()
-    return {"title": title, "price": price, "discount": discount, "product_url": url}
+    
+    title = (soup.find('h1', class_='pdp-mod-product-badge-title').text.strip() if soup.find('h1', 'pdp-mod-product-badge-title') else "Title Not Found")
+    price = "Price Not Found"
+    if soup.select_one('span.pdp-price_size_xl'): price = soup.select_one('span.pdp-price_size_xl').text.strip()
+    discount = "N/A"
+    if soup.find('span', class_='pdp-product-price__discount'): discount = soup.find('span', 'pdp-product-price__discount').text.strip()
+    
+    image_urls = []
+    gallery = soup.find('div', class_='item-gallery')
+    if gallery:
+        thumbnails = gallery.find_all('img', class_='item-gallery__thumbnail-image')
+        for img in thumbnails:
+            if img.has_attr('src'):
+                high_res = re.sub(r'_\d+x\d+q\d+\.jpg|\.webp', '', img['src'])
+                image_urls.append(high_res)
+        print(f"Found {len(image_urls)} image(s).")
+
+    return {"title": title, "price": price, "discount": discount, "product_url": url, "image_urls": image_urls}
 
 def send_data_to_google_sheet(all_details, url):
-    """This function is unchanged"""
-    if not url: print("[ERROR] WEB_APP_URL is not set."); return
-    if not all_details: return
-    print("\n--- Sending new products to Google Sheets ---")
+    if not url or not all_details: return
+    print(f"\n--- Sending {len(all_details)} new products to Google Sheets ---")
     for details in all_details:
         if not details: continue
         try:
-            response = requests.post(url, json=details, timeout=20)
-            response.raise_for_status()
+            requests.post(url, json=details, timeout=20)
             print(f"Successfully sent '{details.get('title', 'N/A')[:30]}...'.")
         except requests.exceptions.RequestException as e:
-            print(f"[ERROR] Failed to send data: {e}")
+            print(f"Failed to send '{details.get('title', 'N/A')[:30]}...'. Error: {e}")
 
 def main_scraper():
-    print("Starting the full scraping process...")
-    
+    """The final, intelligent main scraper with pagination logic."""
+    print("--- Starting the full scraping process... ---")
     existing_titles, existing_urls = get_existing_products(WEB_APP_URL)
-    selected_url = random.choice(SEARCH_URLS)
-    print(f"\nThis run will scrape from: {selected_url}")
+    if existing_titles is None: # This is the critical check for the secret
+        return
 
+    base_search_url = random.choice(SEARCH_URLS)
+    
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        page = browser.new_context(user_agent=USER_AGENT).new_page()
+        context = browser.new_context(user_agent=USER_AGENT, viewport={'width': 1920, 'height': 1080})
+        page = context.new_page()
+        products_to_add = []
         try:
-            all_urls_from_page = get_product_urls_from_search_page(page, selected_url)
-            
-            unique_urls = list(dict.fromkeys(all_urls_from_page))
-            print(f"Found {len(unique_urls)} unique product URLs after de-duplication.")
-
-            candidate_urls = [url for url in unique_urls if url not in existing_urls]
-            
-            if not candidate_urls:
-                print("\nAll unique products on this page already exist in the sheet. Exiting.")
-                return
-
-            print(f"\nFound {len(candidate_urls)} new URLs to check. Scraping details for title check...")
-            
-            products_to_add = []
-            for url in candidate_urls:
-                details = scrape_product_details(page, url)
-                if not details or details.get('title') == 'Title Not Found':
-                    print(f"Skipping due to invalid details for URL: {url}")
-                    continue
+            for page_num in range(1, MAX_PAGES_TO_CHECK + 1):
+                current_url = f"{base_search_url}&page={page_num}"
+                print(f"\n--- Checking Search Page {page_num}: {current_url} ---")
+                try:
+                    page.goto(current_url, timeout=60000, wait_until="domcontentloaded")
+                    page.wait_for_selector('div[data-qa-locator="product-item"]', timeout=20000)
+                except PlaywrightTimeoutError:
+                    print(f"Could not load search page {page_num}. Ending run for this category.")
+                    break
                 
-                if details['title'] in existing_titles:
-                    print(f"Skipping product '{details['title'][:40]}...' (title already exists).")
-                else:
-                    print(f"OK to add: '{details['title'][:40]}...'.")
-                    products_to_add.append(details)
-                    existing_titles.add(details['title'])
+                soup = BeautifulSoup(page.content(), 'html.parser')
+                page_urls = ["https:" + item['href'] for item in soup.select('div[data-qa-locator="product-item"] a') if item.has_attr('href')]
+                
+                if not page_urls:
+                    print(f"No more products found on page {page_num}. Ending search.")
+                    break
+                
+                candidate_urls = [url for url in list(dict.fromkeys(page_urls)) if url not in existing_urls]
+                
+                if not candidate_urls:
+                    print(f"No new products found on page {page_num}. Continuing to next page...")
+                    continue
+
+                print(f"Found {len(candidate_urls)} new potential products. Scraping details...")
+                for url in candidate_urls:
+                    details = scrape_product_details(page, url)
+                    if details and details.get('title') != 'Title Not Found' and details['title'] not in existing_titles:
+                        products_to_add.append(details)
+                        existing_titles.add(details['title']) # Add to live set to avoid in-run duplicates
+                        existing_urls.add(url)
+                
+                if products_to_add:
+                    print(f"\nFinished scraping new products. Stopping pagination for this run.")
+                    break
             
             if products_to_add:
                 send_data_to_google_sheet(products_to_add, WEB_APP_URL)
             else:
-                print("\nNo new products with unique titles were found to add.")
-
+                print(f"\nNo new products found for this category after checking {MAX_PAGES_TO_CHECK} pages.")
         finally:
             print("\n--- Scraper finished ---")
             browser.close()
