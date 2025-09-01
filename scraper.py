@@ -8,8 +8,8 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 
 # --- CONFIGURATION ---
 WEB_APP_URL = os.environ.get("WEB_APP_URL")
-# It will check up to 5 pages of a category before giving up
-MAX_PAGES_TO_CHECK = 5 
+TARGET_PRODUCTS_PER_RUN = 2  # This is the new variable to control the product limit.
+MAX_PAGES_TO_CHECK = 5       # It will check up to 5 pages of a category before giving up
 BASE_DOMAIN = "https://www.daraz.com.bd"
 SEARCH_URLS = [
     "https://www.daraz.com.bd/catalog/?q=shirt", "https://www.daraz.com.bd/catalog/?q=bra",
@@ -48,7 +48,6 @@ def scrape_product_details(page, url):
     try:
         page.goto(url, timeout=90000, wait_until="domcontentloaded")
         page.wait_for_selector("h1.pdp-mod-product-badge-title", timeout=20000)
-        # Scroll and wait to trigger all lazy-loaded elements
         page.evaluate("window.scrollBy(0, window.innerHeight)")
         time.sleep(random.uniform(1, 2))
     except PlaywrightTimeoutError:
@@ -88,10 +87,10 @@ def send_data_to_google_sheet(all_details, url):
             print(f"Failed to send '{details.get('title', 'N/A')[:30]}...'. Error: {e}")
 
 def main_scraper():
-    """The final, intelligent main scraper with pagination logic."""
+    """The final, intelligent main scraper with pagination and product limit logic."""
     print("--- Starting the full scraping process... ---")
     existing_titles, existing_urls = get_existing_products(WEB_APP_URL)
-    if existing_titles is None: # This is the critical check for the secret
+    if existing_titles is None:
         return
 
     base_search_url = random.choice(SEARCH_URLS)
@@ -127,14 +126,21 @@ def main_scraper():
 
                 print(f"Found {len(candidate_urls)} new potential products. Scraping details...")
                 for url in candidate_urls:
+                    # NEW LOGIC: Stop scraping from the current page if the target is met.
+                    if len(products_to_add) >= TARGET_PRODUCTS_PER_RUN:
+                        print(f"Limit of {TARGET_PRODUCTS_PER_RUN} products met. No more scraping for this page.")
+                        break
+                        
                     details = scrape_product_details(page, url)
                     if details and details.get('title') != 'Title Not Found' and details['title'] not in existing_titles:
                         products_to_add.append(details)
-                        existing_titles.add(details['title']) # Add to live set to avoid in-run duplicates
+                        existing_titles.add(details['title']) 
                         existing_urls.add(url)
+                        print(f"Successfully collected product {len(products_to_add)}/{TARGET_PRODUCTS_PER_RUN}.")
                 
-                if products_to_add:
-                    print(f"\nFinished scraping new products. Stopping pagination for this run.")
+                # NEW LOGIC: Stop checking new pages if the target is met.
+                if len(products_to_add) >= TARGET_PRODUCTS_PER_RUN:
+                    print(f"\nTarget of {TARGET_PRODUCTS_PER_RUN} new products reached. Stopping the search for this run.")
                     break
             
             if products_to_add:
