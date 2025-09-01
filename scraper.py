@@ -8,7 +8,8 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 
 # --- CONFIGURATION ---
 WEB_APP_URL = os.environ.get("WEB_APP_URL")
-TARGET_PRODUCTS_PER_RUN = 2  # This is the new variable to control the product limit.
+# Let's change this to 3 as you requested for the example.
+TARGET_PRODUCTS_PER_RUN = 3
 MAX_PAGES_TO_CHECK = 5       # It will check up to 5 pages of a category before giving up
 BASE_DOMAIN = "https://www.daraz.com.bd"
 SEARCH_URLS = [
@@ -75,19 +76,24 @@ def scrape_product_details(page, url):
 
     return {"title": title, "price": price, "discount": discount, "product_url": url, "image_urls": image_urls}
 
-def send_data_to_google_sheet(all_details, url):
-    if not url or not all_details: return
-    print(f"\n--- Sending {len(all_details)} new products to Google Sheets ---")
-    for details in all_details:
-        if not details: continue
-        try:
-            requests.post(url, json=details, timeout=20)
-            print(f"Successfully sent '{details.get('title', 'N/A')[:30]}...'.")
-        except requests.exceptions.RequestException as e:
-            print(f"Failed to send '{details.get('title', 'N/A')[:30]}...'. Error: {e}")
+def send_single_product_to_sheet(details, url):
+    """Sends a single product's data and returns True on success, False on failure."""
+    if not url or not details:
+        return False
+    
+    title_preview = details.get('title', 'N/A')[:40]
+    print(f"--- Attempting to send '{title_preview}...' to Google Sheets ---")
+    try:
+        response = requests.post(url, json=details, timeout=20)
+        response.raise_for_status() # Will raise an error for 4xx/5xx responses
+        print(f"    SUCCESS: Data sent successfully.")
+        return True
+    except requests.exceptions.RequestException as e:
+        print(f"    FAILURE: Could not send '{title_preview}...'. Error: {e}")
+        return False
 
 def main_scraper():
-    """The final, intelligent main scraper with pagination and product limit logic."""
+    """Main scraper that sends products one by one and continues until the target is met."""
     print("--- Starting the full scraping process... ---")
     existing_titles, existing_urls = get_existing_products(WEB_APP_URL)
     if existing_titles is None:
@@ -99,7 +105,10 @@ def main_scraper():
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(user_agent=USER_AGENT, viewport={'width': 1920, 'height': 1080})
         page = context.new_page()
-        products_to_add = []
+        
+        # This new counter tracks successful sends, not just scraped items.
+        successfully_sent_count = 0
+        
         try:
             for page_num in range(1, MAX_PAGES_TO_CHECK + 1):
                 current_url = f"{base_search_url}&page={page_num}"
@@ -124,29 +133,31 @@ def main_scraper():
                     print(f"No new products found on page {page_num}. Continuing to next page...")
                     continue
 
-                print(f"Found {len(candidate_urls)} new potential products. Scraping details...")
+                print(f"Found {len(candidate_urls)} new potential products. Trying to scrape and send until target is met.")
                 for url in candidate_urls:
-                    # NEW LOGIC: Stop scraping from the current page if the target is met.
-                    if len(products_to_add) >= TARGET_PRODUCTS_PER_RUN:
-                        print(f"Limit of {TARGET_PRODUCTS_PER_RUN} products met. No more scraping for this page.")
+                    # Stop scraping new items on this page if our goal has been met.
+                    if successfully_sent_count >= TARGET_PRODUCTS_PER_RUN:
                         break
                         
                     details = scrape_product_details(page, url)
                     if details and details.get('title') != 'Title Not Found' and details['title'] not in existing_titles:
-                        products_to_add.append(details)
-                        existing_titles.add(details['title']) 
-                        existing_urls.add(url)
-                        print(f"Successfully collected product {len(products_to_add)}/{TARGET_PRODUCTS_PER_RUN}.")
+                        # Attempt to send the single product's data right away.
+                        if send_single_product_to_sheet(details, WEB_APP_URL):
+                            successfully_sent_count += 1
+                            existing_titles.add(details['title']) 
+                            existing_urls.add(url)
+                            print(f"Total successful sends so far: {successfully_sent_count}/{TARGET_PRODUCTS_PER_RUN}.")
+                        # If sending fails, the script simply moves on to the next candidate URL.
                 
-                # NEW LOGIC: Stop checking new pages if the target is met.
-                if len(products_to_add) >= TARGET_PRODUCTS_PER_RUN:
-                    print(f"\nTarget of {TARGET_PRODUCTS_PER_RUN} new products reached. Stopping the search for this run.")
+                # Stop checking new pages if the overall target is met.
+                if successfully_sent_count >= TARGET_PRODUCTS_PER_RUN:
+                    print(f"\nTarget of {TARGET_PRODUCTS_PER_RUN} successfully sent products reached. Stopping the search.")
                     break
             
-            if products_to_add:
-                send_data_to_google_sheet(products_to_add, WEB_APP_URL)
+            if successfully_sent_count == 0:
+                print(f"\nNo new products were successfully sent after checking up to {MAX_PAGES_TO_CHECK} pages.")
             else:
-                print(f"\nNo new products found for this category after checking {MAX_PAGES_TO_CHECK} pages.")
+                print(f"\nFinished run. Total products sent successfully: {successfully_sent_count}")
         finally:
             print("\n--- Scraper finished ---")
             browser.close()
