@@ -2,13 +2,10 @@ name: Run My Scraper
 
 on:
   schedule:
-    # OLD CRON: Runs every 6 hours
-    # - cron: '0 */6 * * *'
-    
-    # NEW CRON: Runs every 30 minutes, between 9 AM and 9 PM (GMT+6)
-    # This translates to every 30 mins between 3:00 and 15:59 UTC.
+    # Runs every 30 minutes, between 9 AM and 9 PM (GMT+6)
     - cron: '*/30 3-15 * * *'
       
+  # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
 
 jobs:
@@ -31,6 +28,7 @@ jobs:
 
       - name: Run the Python scraper script
         env:
+          # This is the critical block that makes the secret available to Python
           WEB_APP_URL: ${{ secrets.WEB_APP_URL }}
         run: python scraper.py
 
