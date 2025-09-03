@@ -8,7 +8,7 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 
 # --- CONFIGURATION ---
 WEB_APP_URL = os.environ.get("WEB_APP_URL")
-TARGET_PRODUCTS_PER_RUN = 1
+TARGET_PRODUCTS_PER_RUN = 2
 MAX_PAGES_TO_CHECK = 10
 BASE_DOMAIN = "https://www.daraz.com.bd"
 SEARCH_URLS = [
