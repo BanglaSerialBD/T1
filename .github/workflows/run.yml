@@ -5,7 +5,7 @@ on:
     # Runs every 30 minutes, between 9 AM and 9 PM (GMT+6)
     - cron: '*/30 3-15 * * *'
       
-  # Allows you to run this workflow manually from the Actions tab
+  # Allow you to run this workflow manually from the Actions tab
   workflow_dispatch:
 
 jobs:
