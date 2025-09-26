@@ -8,8 +8,12 @@ on:
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
 
+env:
+  WORKFLOW_ENABLED: "false"   # Change to "false" to disable
+
 jobs:
   build:
+    if: env.WORKFLOW_ENABLED == 'true'   # Only runs if enabled
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -28,7 +32,6 @@ jobs:
 
       - name: Run the Python scraper script
         env:
-          # This is the critical block that makes the secret available to Python
           WEB_APP_URL: ${{ secrets.WEB_APP_URL }}
         run: python scraper.py
 
