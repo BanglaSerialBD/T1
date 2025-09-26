@@ -138,7 +138,7 @@ def scrape_product_details(page, url):
     soup = BeautifulSoup(page.content(), 'html.parser')
     
     title = (soup.find('h1', class_='pdp-mod-product-badge-title').text.strip() if soup.find('h1', 'pdp-mod-product-badge-title') else "Title Not Found")
-    price = "Price Not Found"
+    price = "Prices Not Found"
     if soup.select_one('span.pdp-price_size_xl'): price = soup.select_one('span.pdp-price_size_xl').text.strip()
     discount = "N/A"
     if soup.find('span', class_='pdp-product-price__discount'): discount = soup.find('span', 'pdp-product-price__discount').text.strip()
