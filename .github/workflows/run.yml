@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 env:
-  WORKFLOW_ENABLED: "true"   # Change to "false" to disable
+  WORKFLOW_ENABLED: "false"   # Change to "false" to disable
 
 jobs:
   build:
