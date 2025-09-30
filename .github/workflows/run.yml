@@ -1,44 +1,91 @@
-name: Run My Scraper
+# This is the new, intelligent workflow file for your scraper.
+name: Run My Smart Scraper
 
 on:
   schedule:
-    # Runs every 30 minutes, between 9 AM and 9 PM (GMT+6)
-    - cron: '*/30 3-15 * * *'
-      
+    # --- SCHEDULE FOR ACCOUNT #1 ---
+    # This schedule will run at the top of every hour.
+    # We will use a different schedule for your other accounts.
+    - cron: '0 * * * *'
+
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
 
 env:
-  WORKFLOW_ENABLED: "true"   # Change to "false" to disable
+  WORKFLOW_ENABLED: "true"
+  # This correctly pulls the new URL you just saved in the secrets
+  WEB_APP_URL: ${{ secrets.WEB_APP_URL }}
 
 jobs:
   build:
-    if: env.WORKFLOW_ENABLED == 'true'   # Only runs if enabled
+    if: env.WORKFLOW_ENABLED == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v3
 
+      # --- STEP 1: The "Intelligence" Check ---
+      - name: Check if another scraper has run recently
+        id: check_status
+        run: |
+          echo "Checking status from the Google App..."
+          # The new Apps Script needs `?action=get_status` in the URL to work
+          response=$(curl --silent --location "${WEB_APP_URL}?action=get_status")
+          echo "API Response: $response"
+
+          # Use jq (pre-installed) to safely parse the JSON response
+          last_run_timestamp=$(echo $response | jq -r '.last_run')
+          current_timestamp=$(date +%s)000
+          
+          echo "Last run was at: $last_run_timestamp"
+          echo "Current time is: $current_timestamp"
+          
+          # Calculate difference in minutes. We set a 14-minute threshold for a 15-min schedule.
+          time_diff_minutes=$(( (current_timestamp - last_run_timestamp) / 60000 ))
+          echo "Time since last successful run: $time_diff_minutes minutes."
+          
+          # If another job finished less than 14 mins ago, we stop.
+          if [ "$time_diff_minutes" -lt 14 ]; then
+            echo "SUCCESS: Job was completed recently by another worker. Skipping this run to save minutes."
+            echo "should_run=false" >> $GITHUB_OUTPUT
+          else
+            echo "INFO: It is time to work. Proceeding with the full scrape."
+            echo "should_run=true" >> $GITHUB_OUTPUT
+          fi
+
+      # The 'if' condition on all subsequent steps ensures they ONLY run if the check above passes.
       - name: Set up Python
+        if: steps.check_status.outputs.should_run == 'true'
         uses: actions/setup-python@v4
         with:
           python-version: '3.10'
 
       - name: Install dependencies and browsers
+        if: steps.check_status.outputs.should_run == 'true'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           playwright install --with-deps chromium
 
       - name: Run the Python scraper script
-        env:
-          WEB_APP_URL: ${{ secrets.WEB_APP_URL }}
+        id: scrape
+        if: steps.check_status.outputs.should_run == 'true'
         run: python scraper.py
+      
+      # --- STEP 3: Report back on success ---
+      - name: Update Last Run Timestamp on Success
+        # This only runs if the 'scrape' step was successful
+        if: success() && steps.check_status.outputs.should_run == 'true' && steps.scrape.outcome == 'success'
+        run: |
+          echo "Scraping was successful. Updating the status timestamp..."
+          # This sends the special 'action' message to the Apps Script
+          curl --location --request POST "${WEB_APP_URL}" \
+          --header 'Content-Type: application/json' \
+          --data '{"action": "update_status"}'
 
       - name: Upload Debug Screenshot on Failure
-        if: failure()
+        if: failure() && steps.check_status.outputs.should_run == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: debug-screenshots
-          path: |
-            debug_*.png
+          path: 'debug_*.png'
